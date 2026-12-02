@@ -1,8 +1,9 @@
 // 智投素材排行榜数据自动更新脚本
 // 用法：COOKIE="shiroCookie=xxxx" node scripts/update_data.mjs
-// 逻辑与智投页面同口径：一次请求 plineForm=xmtplay,cltplay，服务端聚合两线数值；
-// 另拉两条单线的素材 ID 集合，用于标记跨线素材（_bothLines）。
-// 可调参数（环境变量）：COOKIE / MIN_CONSUME(默认500) / PLINES(默认xmtplay,cltplay)
+// 全业务线方案：逐条业务线拉取（多线合并请求服务端会超时，单线快），
+// 再按智投服务端同口径精确合并——消耗/计划数/花费等可加指标跨线求和，
+// 均广告消耗=总消耗÷总计划数（与页面合并视图实测一致），比率类指标取消耗最大线的值。
+// 可调参数（环境变量）：COOKIE / MIN_CONSUME(默认500) / PLINES(默认全业务线，逗号分隔)
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +14,41 @@ const LIMIT = 100;
 const PAGE_GAP_MS = 1500;
 const MAX_RETRY = 4;
 const MIN_CONSUME = Number(process.env.MIN_CONSUME) || 500;
-const PLINES = process.env.PLINES || 'xmtplay,cltplay';
-const BIZ_LABEL = '两业务线合并';
-const LINE_LABELS = { xmtplay: '新媒体-短剧', cltplay: '客户端-付费短剧' };
+// 业务线枚举（2026-12-01 从排行榜页面 HTML 抓取的真实 value => 文案），novel:true 为小说类
+const LINE_DEFS = [
+  { v: 'xmtplay',    label: '新媒体-短剧' },
+  { v: 'cltplay',    label: '客户端-付费短剧' },
+  { v: 'kyyplay',    label: '快应用-短剧' },
+  { v: 'syhplay',    label: '客户端-免费短剧' },
+  { v: 'syhkyyplay', label: '快应用-免费短剧' },
+  { v: 'cpsvideomf', label: '新媒体-免费短剧' },
+  { v: 'nxhplay',    label: '内循环-短剧' },
+  { v: 'nxhplaymf',  label: '内循环-免费短剧' },
+  { v: 'nxhcpsplay', label: '内循环-分销短剧' },
+  { v: 'nxhfplaymf', label: '内循环-分销免费短剧' },
+  { v: 'fxdjfx',     label: '番茄短剧分销' },
+  { v: 'wxdrama',    label: '微信短剧' },
+  { v: 'kyy',        label: '快应用' },
+  { v: 'syh',        label: '商业化-客户端' },
+  { v: 'syhkyy',     label: '商业化-快应用' },
+  { v: 'cltgold',    label: '客户端-金币' },
+  { v: 'hwkyy',      label: '华为快应用' },
+  { v: 'cpsread',    label: '新媒体-阳光小程序' },
+  { v: 'cpsshort',   label: '新媒体-短篇' },
+  { v: 'cpsdyfree',  label: '头条端原生-免费' },
+  { v: 'cpsdy',      label: '头条端原生-付费' },
+  { v: 'syhplaymjb', label: '客户端-免费马甲包' },
+  { v: 'wxiaanat',   label: '微信IAA端原生' },
+  { v: 'cpsyg',      label: '新媒体-阳光书城', novel: true },
+  { v: 'cpsfree',    label: '新媒体-免费小说', novel: true },
+  { v: 'nxh',        label: '内循环-付费小说', novel: true },
+  { v: 'nxhfree',    label: '内循环-免费小说', novel: true },
+  { v: 'cltmain',    label: '客户端-付费小说', novel: true }
+];
+const LINE_LABELS = Object.fromEntries(LINE_DEFS.map(d => [d.v, d.label]));
+const ALL_PLINES = LINE_DEFS.map(d => d.v).join(',');
+const PLINES = process.env.PLINES || ALL_PLINES;
+const BIZ_LABEL = '全业务线合并';
 
 function getCookie() {
   if (process.env.COOKIE && process.env.COOKIE.trim()) return process.env.COOKIE.trim();
@@ -106,42 +139,71 @@ function pick(r) {
   };
 }
 
-async function main() {
-  console.log('开始：业务线=' + PLINES + '，消耗>' + MIN_CONSUME);
-  const merged = await pullAll(PLINES);
-  if (!merged.length) { console.error('合并口径返回 0 行，疑似 Cookie 失效，中止（不覆盖数据）'); process.exit(2); }
-  console.log('合并口径 ' + merged.length + ' 条');
+// 跨线求和的可加指标（与智投服务端聚合口径一致）
+const ADD_FIELDS = ['consume', 'czMoneyDay', 'mixConsume', 'consumeDay3', 'consumeDay7', 'consumeDay15'];
+// 比率类指标不可求和，取消耗最大业务线的值
+const RATE_FIELDS = ['roi', 'ctrDay', 'cvrDay', 'roiDay3', 'roiDay7', 'roiDay15'];
 
-  // 两条单线的素材 ID 集合 → 标记跨线素材
-  const sets = {};
-  for (const code of PLINES.split(',')) {
-    if (!LINE_LABELS[code]) continue;
+async function main() {
+  const codes = PLINES.split(',').filter(c => LINE_LABELS[c]);
+  if (!codes.length) { console.error('PLINES 里没有可识别的业务线代号'); process.exit(1); }
+  console.log('开始：业务线 ' + codes.length + ' 条，消耗>' + MIN_CONSUME);
+
+  // 1) 逐条业务线拉取
+  const perLine = {};
+  let totalRows = 0;
+  for (const code of codes) {
     const rows = await pullAll(code);
-    sets[code] = new Set(rows.map(r => String(r.selfMaterialId)));
-    console.log(LINE_LABELS[code] + ' ' + rows.length + ' 条（用于跨线标记）');
+    perLine[code] = rows;
+    totalRows += rows.length;
+    console.log(LINE_LABELS[code] + ': ' + rows.length + ' 条');
     await sleep(PAGE_GAP_MS);
   }
+  if (!totalRows) { console.error('所有业务线均返回 0 行，疑似 Cookie 失效，中止（不覆盖数据）'); process.exit(2); }
 
-  merged.sort((a, b) => (Number(b.consume) || 0) - (Number(a.consume) || 0));
-  const items = merged.map((r, i) => {
-    const id = String(r.selfMaterialId);
-    const lines = Object.keys(sets).filter(c => sets[c].has(id)).map(c => LINE_LABELS[c]);
-    return {
-      _businessLine: BIZ_LABEL,
-      _businessLineCode: PLINES,
-      _lines: lines.length ? lines : [LINE_LABELS[PLINES.split(',')[0]]],
-      _bothLines: lines.length > 1,
-      _rank: i + 1,
-      ...pick(r)
-    };
-  });
+  // 2) 跨线合并：同一素材（素材ID，缺失时用 名称|url 复合键）各线求和
+  const map = new Map();
+  for (const code of codes) {
+    for (const raw of perLine[code]) {
+      const key = raw.selfMaterialId != null
+        ? 'id:' + String(raw.selfMaterialId)
+        : 'n:' + (raw.materialName || '') + '|' + (raw.materialUrl || '');
+      let it = map.get(key);
+      if (!it) {
+        it = { row: pick(raw), lines: [LINE_LABELS[code]], dom: raw };
+        map.set(key, it);
+      } else {
+        it.lines.push(LINE_LABELS[code]);
+        for (const f of ADD_FIELDS) it.row[f] = (Number(it.row[f]) || 0) + (Number(raw[f]) || 0);
+        it.row.planNumDay += Math.round(Number(raw.planNumDay) || 0);
+        it.row.planNumYesterday += Math.round(Number(raw.planNumYesterday) || 0);
+        if ((Number(raw.consume) || 0) > (Number(it.dom.consume) || 0)) it.dom = raw;
+        for (const f of RATE_FIELDS) it.row[f] = Number(it.dom[f]) || 0;
+      }
+    }
+  }
+  const mergedArr = [...map.values()];
+  for (const it of mergedArr) {
+    it.row.consumePlanNumRate = it.row.planNumDay > 0 ? it.row.consume / it.row.planNumDay : 0;
+  }
+  mergedArr.sort((a, b) => b.row.consume - a.row.consume);
+  console.log('合并后 ' + mergedArr.length + ' 条素材');
+
+  const items = mergedArr.map((it, i) => ({
+    _businessLine: BIZ_LABEL,
+    _businessLineCode: PLINES,
+    _lines: it.lines,
+    _bothLines: it.lines.length > 1,
+    _rank: i + 1,
+    ...it.row
+  }));
 
   const now = new Date();
   const payload = {
     updateTime: now.toISOString(),
     updateTimeCN: now.toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }),
     total: items.length,
-    source: '智投 listNoCount（一次请求 plineForm=' + PLINES + '，与页面同口径；消耗>' + MIN_CONSUME + '）',
+    source: '智投 listNoCount（逐线拉取 ' + codes.length + ' 条业务线，按智投合并口径精确合并；消耗>' + MIN_CONSUME + '）',
     items
   };
   const dataJs = 'window.MR_DATA = ' + JSON.stringify(payload) + ';\n';
