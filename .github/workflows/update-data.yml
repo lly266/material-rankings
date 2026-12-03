@@ -2,11 +2,15 @@ name: 更新排行榜数据
 
 on:
   schedule:
-    - cron: '*/30 * * * *'   # 每 30 分钟（UTC，可能有几分钟延迟）
+    - cron: '13,43 * * * *'   # 每 30 分钟，错开整点高峰（UTC）；改动 cron 会触发计划重新注册
   workflow_dispatch:          # 支持在 Actions 页面手动触发
 
 permissions:
   contents: write
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false   # 上一次还没跑完时，新触发的排队等待而不是并行
 
 jobs:
   update:
