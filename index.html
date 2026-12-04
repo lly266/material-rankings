@@ -480,7 +480,7 @@ function updateLiveBadge() {
   var b = document.getElementById('liveBadge');
   if (b) {
     var live = (activeSource === 'live');
-    b.className = 'livebadge ' + (LIVE.running ? 'busy' : (live ? 'on' : (LIVE.ready ? 'busy' : 'off')));
+    b.className = 'livebadge ' + (LIVE.running ? 'busy' : (live ? 'on' : (LIVE.ready ? 'on' : 'off')));
     b.textContent = LIVE.running ? '拉取中' : (live ? '⚡ 实时' : (LIVE.ready ? '⚡ 可刷新' : '快照'));
     b.title = LIVE.running
       ? (LIVE.msg || '正在直连智投拉取实时数据')
